@@ -42,7 +42,8 @@ static const char *kHost = "slider.cira.colostate.edu";
 static const size_t kMaxPng = 900 * 1024;
 static const unsigned long kRefreshMs = 10UL * 60UL * 1000UL;
 static const unsigned long kDefaultCadenceMs = 10UL * 60UL * 1000UL;
-static const unsigned long kLeftHoldMs = 500;
+static const unsigned long kLeftShortPressMs = 500;
+static const unsigned long kPowerOffHoldMs = 3000;
 // Five decoded neighbor frames; plus the display and staging frames (~224 KB total).
 static const int kPrefetchSlots = 5;
 static const size_t kFrameBytes = 128 * 128 * sizeof(uint16_t);
@@ -165,15 +166,20 @@ static void drawSatHeader() {
 
 static void drawCacheDots();
 
+static void powerOff() {
+  digitalWrite(PIN_LCD_BL, LOW);
+  digitalWrite(PIN_PWR_CTL, LOW);
+  while (true) delay(1000);
+}
+
 static void updateLedFromFrame(const uint16_t *pixels) {
   uint32_t luminanceSum = 0;
   uint32_t validPixels = 0;
-  uint32_t greenPixels = 0;
-  uint32_t bluePixels = 0;
+  uint32_t terrainPixels = 0;
 
-  // Sample every fourth pixel in each direction; ignore near-black space/background.
-  for (int y = 0; y < 128; y += 4) {
-    for (int x = 0; x < 128; x += 4) {
+  // Sample non-black pixels; green and tan/brown pixels indicate visible terrain.
+  for (int y = 0; y < 128; y += 2) {
+    for (int x = 0; x < 128; x += 2) {
       uint16_t rgb = __builtin_bswap16(pixels[y * 128 + x]);
       uint8_t r = ((rgb >> 11) & 0x1f) * 255 / 31;
       uint8_t g = ((rgb >> 5) & 0x3f) * 255 / 63;
@@ -182,21 +188,20 @@ static void updateLedFromFrame(const uint16_t *pixels) {
       if (luminance < 18) continue;
       luminanceSum += luminance;
       validPixels++;
-      if (g > r * 1.15f && g > b * 1.08f && g > 55) greenPixels++;
-      if (b > r * 1.15f && b > g * 1.05f && b > 50) bluePixels++;
+
+      bool green = g >= 40 && g * 100 >= r * 108 && g * 100 >= b * 90;
+      bool brown = r >= 35 && r * 100 >= g * 105 && g * 100 >= b * 110;
+      if (green || brown) terrainPixels++;
     }
   }
 
-  CRGB color = CRGB::Blue;
-  if (validPixels) {
-    uint32_t averageLuminance = luminanceSum / validPixels;
-    if (averageLuminance < 78 && bluePixels > greenPixels) {
-      color = CRGB(72, 0, 160);  // dark/night scene: violet
-    } else if (greenPixels * 100 >= validPixels * 4) {
-      color = CRGB::Green;       // noticeable green land/cloud palette
-    } else if (bluePixels > greenPixels) {
-      color = CRGB::Blue;
-    }
+  CRGB color;
+  if (!validPixels || luminanceSum / validPixels < 55) {
+    color = CRGB(128, 0, 255);  // dark/night image: solid violet
+  } else if (terrainPixels * 200 >= validPixels) {  // at least 0.5% terrain-colored samples
+    color = CRGB::Green;        // visible green or brown terrain
+  } else {
+    color = CRGB::Blue;         // ocean/clouds with no significant terrain
   }
 
   statusLed[0] = color;
@@ -344,7 +349,7 @@ static void serviceButtons() {
         leftDownMs = now;
         leftHoldIgnored = false;
       } else {
-        if (!leftHoldIgnored && now - leftDownMs < kLeftHoldMs) {
+        if (!leftHoldIgnored && now - leftDownMs < kLeftShortPressMs) {
           int nextIndex = (satIndex + kCount - 1) % kCount;
           retainDisplayedFrame(nextIndex);
           satIndex = nextIndex;
@@ -357,8 +362,9 @@ static void serviceButtons() {
     }
   } else {
     leftEdgeMs = 0;
-    if (leftStable == LOW && !leftHoldIgnored && now - leftDownMs >= kLeftHoldMs) {
-      leftHoldIgnored = true;  // GPIO1 is also power; a long press turns the board off
+    if (leftStable == LOW && !leftHoldIgnored && now - leftDownMs >= kPowerOffHoldMs) {
+      leftHoldIgnored = true;
+      powerOff();
     }
   }
 
@@ -974,6 +980,7 @@ void startCaptivePortal() {
   server.onNotFound(handlePortalRoot);
   server.begin();
   while (true) {
+    serviceButtons();
     dnsServer.processNextRequest();
     server.handleClient();
     delay(10);
@@ -991,8 +998,8 @@ void setup() {
   pinMode(PIN_BTN_B, INPUT_PULLUP);
 
   FastLED.addLeds<WS2812, PIN_RGB_LED, GRB>(statusLed, 1);
-  FastLED.setBrightness(28);
-  statusLed[0] = CRGB::Blue;
+  FastLED.setBrightness(12);
+  statusLed[0] = CRGB::Black;
   FastLED.show();
 
   Serial.begin(115200);
